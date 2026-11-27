@@ -1,7 +1,6 @@
 import os
 import zipfile
 
-# Kept as PixelProCam so existing .github/workflows/build-apk.yml works with zero edits
 PROJECT_DIR = "PixelProCam"
 ZIP_NAME = "MJCam.zip"
 
@@ -60,8 +59,8 @@ android {
         applicationId = "com.mjcam.app"
         minSdk = 34
         targetSdk = 35
-        versionCode = 4
-        versionName = "2.1.0"
+        versionCode = 5
+        versionName = "2.1.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -124,7 +123,7 @@ dependencies {
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
-            android:name=".MainActivity"
+            android:name="com.pixelprocam.app.MainActivity"
             android:exported="true"
             android:screenOrientation="fullUser"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
@@ -439,7 +438,6 @@ data class CameraCapabilities(
     val supportsUnprocessedAudio: Boolean = false,
     val supportsNightExtension: Boolean = false,
     val supportsHdrExtension: Boolean = false,
-    val hasUltrawidePhysical: Boolean = false,
     val hasFrontCamera: Boolean = true
 )
 
@@ -450,9 +448,9 @@ data class CameraUiState(
     val captureType: CaptureType = CaptureType.VIDEO,
     val mode: ShootMode = ShootMode.M,
     val lens: LensChoice = LensChoice.WIDE,
-    val lockPhysicalLens: Boolean = true,
+    val lockLensDuringRec: Boolean = true,
     val iso: Int = 200,
-    val shutterNs: Long = 8_333_333L,
+    val shutterNs: Long = 16_666_666L,
     val focusDistance: Float? = null,
     val aeAfLocked: Boolean = false,
     val focusPointNorm: Pair<Float, Float>? = null,
@@ -463,11 +461,9 @@ data class CameraUiState(
     val wbTint: Int = 0,
     val evIndex: Int = 0,
     val zoomRatio: Float = 1.0f,
-    // Photo modes
     val captureRaw: Boolean = true,
     val rawBurstStack: Boolean = false,
     val extensionMode: ExtensionMode = ExtensionMode.OFF,
-    // Monitoring tools
     val focusPeaking: Boolean = false,
     val zebraStripes: Boolean = false,
     val falseColor: Boolean = false,
@@ -478,9 +474,8 @@ data class CameraUiState(
     val lutEnabled: Boolean = false,
     val lutName: String = "OFF",
     val lutIntensity: Float = 1.0f,
-    // Video setup (defaults to RAW LOG 4K 60fps)
     val videoResolution: VideoResolution = VideoResolution.UHD_4K,
-    val videoFps: VideoFps = VideoFps.FPS_60,
+    val videoFps: VideoFps = VideoFps.FPS_30,
     val videoProfile: VideoProfile = VideoProfile.RAW_LOG,
     val shutterAngle: ShutterAngle = ShutterAngle.A180,
     val shutterAngleLock: Boolean = true,
@@ -489,11 +484,9 @@ data class CameraUiState(
     val lockLandscape169: Boolean = false,
     val deSharpen: Boolean = true,
     val torchOn: Boolean = false,
-    // Audio setup
     val unprocessedAudio: Boolean = true,
     val selectedAudioDeviceId: Int = -1,
     val routedAudioLabel: String = "Auto Mic",
-    // Slate & runtime
     val slate: SlateInfo = SlateInfo(),
     val thermalLabel: String = "OK",
     val isRecording: Boolean = false,
@@ -632,25 +625,29 @@ class PixelVideoRecorder(private val context: Context) {
     }
 
     val supportsUnprocessedAudio: Boolean by lazy {
-        audioManager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+        runCatching {
+            audioManager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+        }.getOrDefault(false)
     }
 
     fun listAudioInputs(): List<AudioInputOption> {
         val list = mutableListOf(AudioInputOption(-1, "System Auto", "AUTO"))
-        val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-        inputs.forEach { dev ->
-            val typeStr = when (dev.type) {
-                AudioDeviceInfo.TYPE_BUILTIN_MIC -> "INTERNAL"
-                AudioDeviceInfo.TYPE_USB_DEVICE,
-                AudioDeviceInfo.TYPE_USB_HEADSET,
-                AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB-C"
-                AudioDeviceInfo.TYPE_WIRED_HEADSET -> "3.5mm"
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                AudioDeviceInfo.TYPE_BLE_HEADSET -> "BT"
-                else -> "EXT"
+        runCatching {
+            val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            inputs.forEach { dev ->
+                val typeStr = when (dev.type) {
+                    AudioDeviceInfo.TYPE_BUILTIN_MIC -> "INTERNAL"
+                    AudioDeviceInfo.TYPE_USB_DEVICE,
+                    AudioDeviceInfo.TYPE_USB_HEADSET,
+                    AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB-C"
+                    AudioDeviceInfo.TYPE_WIRED_HEADSET -> "3.5mm"
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                    AudioDeviceInfo.TYPE_BLE_HEADSET -> "BT"
+                    else -> "EXT"
+                }
+                val label = dev.productName?.toString()?.takeIf { it.isNotBlank() } ?: "Mic #${dev.id}"
+                list.add(AudioInputOption(dev.id, "$label ($typeStr)", typeStr))
             }
-            val label = dev.productName?.toString()?.takeIf { it.isNotBlank() } ?: "Mic #${dev.id}"
-            list.add(AudioInputOption(dev.id, "$label ($typeStr)", typeStr))
         }
         return list.distinctBy { it.id }
     }
@@ -700,15 +697,19 @@ class PixelVideoRecorder(private val context: Context) {
 
         val preferredDevice: AudioDeviceInfo? = if (!recordAudio) {
             null
-        } else if (preferredAudioDeviceId >= 0) {
-            audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-                .firstOrNull { it.id == preferredAudioDeviceId }
         } else {
-            audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
-                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
-            }
+            runCatching {
+                val devs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                if (preferredAudioDeviceId >= 0) {
+                    devs.firstOrNull { it.id == preferredAudioDeviceId }
+                } else {
+                    devs.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                    }
+                }
+            }.getOrNull()
         }
 
         val mr = MediaRecorder(context).apply {
@@ -991,7 +992,6 @@ object CubeLutLoader {
             }
         }
 
-    // Monitoring LUT matching MJ Cam's 100x RAW LOG curve
     fun builtInRawLogToRec709(): CubeLut = buildProceduralLut("RawLog->709", 17) { r, g, b ->
         fun invRawLog(v: Float): Float {
             val unlifted = ((v - 0.03f) / 0.97f).coerceIn(0f, 1f)
@@ -1190,67 +1190,68 @@ private class CameraGlRenderer(
         }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
-        uTextureLoc = GLES30.glGetUniformLocation(program, "uTexture")
-        uLutTexLoc = GLES30.glGetUniformLocation(program, "uLutTex")
-        uTexMatrixLoc = GLES30.glGetUniformLocation(program, "uTexMatrix")
-        uDisplayRotLoc = GLES30.glGetUniformLocation(program, "uDisplayRot")
-        uPeakingLoc = GLES30.glGetUniformLocation(program, "uPeaking")
-        uZebraLoc = GLES30.glGetUniformLocation(program, "uZebra")
-        uFalseColorLoc = GLES30.glGetUniformLocation(program, "uFalseColor")
-        uTimeLoc = GLES30.glGetUniformLocation(program, "uTime")
-        uTexelSizeLoc = GLES30.glGetUniformLocation(program, "uTexelSize")
-        uLutEnabledLoc = GLES30.glGetUniformLocation(program, "uLutEnabled")
-        uLutSizeLoc = GLES30.glGetUniformLocation(program, "uLutSize")
-        uLutIntensityLoc = GLES30.glGetUniformLocation(program, "uLutIntensity")
-        uDomainMinLoc = GLES30.glGetUniformLocation(program, "uDomainMin")
-        uDomainMaxLoc = GLES30.glGetUniformLocation(program, "uDomainMax")
+        runCatching {
+            program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+            uTextureLoc = GLES30.glGetUniformLocation(program, "uTexture")
+            uLutTexLoc = GLES30.glGetUniformLocation(program, "uLutTex")
+            uTexMatrixLoc = GLES30.glGetUniformLocation(program, "uTexMatrix")
+            uDisplayRotLoc = GLES30.glGetUniformLocation(program, "uDisplayRot")
+            uPeakingLoc = GLES30.glGetUniformLocation(program, "uPeaking")
+            uZebraLoc = GLES30.glGetUniformLocation(program, "uZebra")
+            uFalseColorLoc = GLES30.glGetUniformLocation(program, "uFalseColor")
+            uTimeLoc = GLES30.glGetUniformLocation(program, "uTime")
+            uTexelSizeLoc = GLES30.glGetUniformLocation(program, "uTexelSize")
+            uLutEnabledLoc = GLES30.glGetUniformLocation(program, "uLutEnabled")
+            uLutSizeLoc = GLES30.glGetUniformLocation(program, "uLutSize")
+            uLutIntensityLoc = GLES30.glGetUniformLocation(program, "uLutIntensity")
+            uDomainMinLoc = GLES30.glGetUniformLocation(program, "uDomainMin")
+            uDomainMaxLoc = GLES30.glGetUniformLocation(program, "uDomainMax")
 
-        val textures = IntArray(3)
-        GLES30.glGenTextures(3, textures, 0)
-        cameraTextureId = textures[0]
-        lutTextureId = textures[1]
-        histTex = textures[2]
+            val textures = IntArray(3)
+            GLES30.glGenTextures(3, textures, 0)
+            cameraTextureId = textures[0]
+            lutTextureId = textures[1]
+            histTex = textures[2]
 
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
+            GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
 
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, histTex)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, histW, histH, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, histTex)
+            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, histW, histH, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
 
-        val fbos = IntArray(1)
-        GLES30.glGenFramebuffers(1, fbos, 0)
-        histFbo = fbos[0]
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, histTex, 0)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            val fbos = IntArray(1)
+            GLES30.glGenFramebuffers(1, fbos, 0)
+            histFbo = fbos[0]
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, histTex, 0)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
-        pendingLut?.let {
-            uploadLutInternal(it)
-            pendingLut = null
+            pendingLut?.let {
+                uploadLutInternal(it)
+                pendingLut = null
+            }
+
+            val st = SurfaceTexture(cameraTextureId).apply {
+                setDefaultBufferSize(1920, 1080)
+                setOnFrameAvailableListener { onFrameAvailable() }
+            }
+            surfaceTexture = st
+            val surf = Surface(st)
+            outputSurface = surf
+            onSurfaceReady(surf)
         }
-
-        // 1920x1080 default matches Pixel 7 120fps high-speed preview requirements
-        val st = SurfaceTexture(cameraTextureId).apply {
-            setDefaultBufferSize(1920, 1080)
-            setOnFrameAvailableListener { onFrameAvailable() }
-        }
-        surfaceTexture = st
-        val surf = Surface(st)
-        outputSurface = surf
-        onSurfaceReady(surf)
     }
 
     fun uploadLut(lut: CubeLut) {
@@ -1262,17 +1263,19 @@ private class CameraGlRenderer(
     }
 
     private fun uploadLutInternal(lut: CubeLut) {
-        lut.rgbaBuffer.position(0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
-        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
-        GLES30.glTexImage3D(
-            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGBA8,
-            lut.size, lut.size, lut.size, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, lut.rgbaBuffer
-        )
-        lutSize = lut.size
-        lutDomainMin = lut.domainMin
-        lutDomainMax = lut.domainMax
+        runCatching {
+            lut.rgbaBuffer.position(0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
+            GLES30.glTexImage3D(
+                GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGBA8,
+                lut.size, lut.size, lut.size, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, lut.rgbaBuffer
+            )
+            lutSize = lut.size
+            lutDomainMin = lut.domainMin
+            lutDomainMax = lut.domainMax
+        }
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -1283,60 +1286,63 @@ private class CameraGlRenderer(
 
     override fun onDrawFrame(gl: GL10?) {
         val st = surfaceTexture ?: return
-        st.updateTexImage()
-        st.getTransformMatrix(stMatrix)
-        frameCounter += 0.15f
+        if (program == 0) return
+        runCatching {
+            st.updateTexImage()
+            st.getTransformMatrix(stMatrix)
+            frameCounter += 0.15f
 
-        GLES30.glUseProgram(program)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
-        GLES30.glUniform1i(uTextureLoc, 0)
+            GLES30.glUseProgram(program)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
+            GLES30.glUniform1i(uTextureLoc, 0)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
-        GLES30.glUniform1i(uLutTexLoc, 1)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
+            GLES30.glUniform1i(uLutTexLoc, 1)
 
-        GLES30.glUniformMatrix4fv(uTexMatrixLoc, 1, false, stMatrix, 0)
-        GLES30.glUniform1i(uDisplayRotLoc, displayRotationDeg)
-        GLES30.glUniform1f(uTimeLoc, frameCounter)
-        GLES30.glUniform2f(uTexelSizeLoc, 1f / viewWidth.toFloat(), 1f / viewHeight.toFloat())
-        GLES30.glUniform1f(uLutSizeLoc, lutSize.toFloat().coerceAtLeast(2f))
-        GLES30.glUniform1f(uLutIntensityLoc, lutIntensity)
-        GLES30.glUniform3fv(uDomainMinLoc, 1, lutDomainMin, 0)
-        GLES30.glUniform3fv(uDomainMaxLoc, 1, lutDomainMax, 0)
+            GLES30.glUniformMatrix4fv(uTexMatrixLoc, 1, false, stMatrix, 0)
+            GLES30.glUniform1i(uDisplayRotLoc, displayRotationDeg)
+            GLES30.glUniform1f(uTimeLoc, frameCounter)
+            GLES30.glUniform2f(uTexelSizeLoc, 1f / viewWidth.toFloat(), 1f / viewHeight.toFloat())
+            GLES30.glUniform1f(uLutSizeLoc, lutSize.toFloat().coerceAtLeast(2f))
+            GLES30.glUniform1f(uLutIntensityLoc, lutIntensity)
+            GLES30.glUniform3fv(uDomainMinLoc, 1, lutDomainMin, 0)
+            GLES30.glUniform3fv(uDomainMaxLoc, 1, lutDomainMax, 0)
 
-        vertexData.position(0)
-        GLES30.glEnableVertexAttribArray(0)
-        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, vertexData)
-        vertexData.position(2)
-        GLES30.glEnableVertexAttribArray(1)
-        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, vertexData)
+            vertexData.position(0)
+            GLES30.glEnableVertexAttribArray(0)
+            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, vertexData)
+            vertexData.position(2)
+            GLES30.glEnableVertexAttribArray(1)
+            GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, vertexData)
 
-        histFrameTick++
-        if (histogramEnabled && histFbo != 0 && histFrameTick % 6 == 0) {
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
-            GLES30.glViewport(0, 0, histW, histH)
-            GLES30.glUniform1i(uPeakingLoc, 0)
-            GLES30.glUniform1i(uZebraLoc, 0)
-            GLES30.glUniform1i(uFalseColorLoc, 0)
-            GLES30.glUniform1i(uLutEnabledLoc, 0)
+            histFrameTick++
+            if (histogramEnabled && histFbo != 0 && histFrameTick % 6 == 0) {
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
+                GLES30.glViewport(0, 0, histW, histH)
+                GLES30.glUniform1i(uPeakingLoc, 0)
+                GLES30.glUniform1i(uZebraLoc, 0)
+                GLES30.glUniform1i(uFalseColorLoc, 0)
+                GLES30.glUniform1i(uLutEnabledLoc, 0)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+                histReadBuf.position(0)
+                GLES30.glReadPixels(0, 0, histW, histH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, histReadBuf)
+                computeHistogramAndNotify()
+
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                GLES30.glViewport(0, 0, viewWidth, viewHeight)
+            }
+
+            val applyLut = lutEnabled && lutSize >= 2
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            GLES30.glUniform1i(uPeakingLoc, if (focusPeakingEnabled) 1 else 0)
+            GLES30.glUniform1i(uZebraLoc, if (zebraEnabled) 1 else 0)
+            GLES30.glUniform1i(uFalseColorLoc, if (falseColorEnabled) 1 else 0)
+            GLES30.glUniform1i(uLutEnabledLoc, if (applyLut) 1 else 0)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-
-            histReadBuf.position(0)
-            GLES30.glReadPixels(0, 0, histW, histH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, histReadBuf)
-            computeHistogramAndNotify()
-
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-            GLES30.glViewport(0, 0, viewWidth, viewHeight)
         }
-
-        val applyLut = lutEnabled && lutSize >= 2
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-        GLES30.glUniform1i(uPeakingLoc, if (focusPeakingEnabled) 1 else 0)
-        GLES30.glUniform1i(uZebraLoc, if (zebraEnabled) 1 else 0)
-        GLES30.glUniform1i(uFalseColorLoc, if (falseColorEnabled) 1 else 0)
-        GLES30.glUniform1i(uLutEnabledLoc, if (applyLut) 1 else 0)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
     }
 
     private fun computeHistogramAndNotify() {
@@ -1492,9 +1498,11 @@ private class CameraGlRenderer(
 
     "app/src/main/java/com/pixelprocam/app/camera/PixelCameraEngine.kt": r'''package com.pixelprocam.app.camera
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.ImageFormat
 import android.hardware.camera2.*
 import android.hardware.camera2.params.DynamicRangeProfiles
@@ -1516,6 +1524,7 @@ import android.provider.MediaStore
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import androidx.core.content.ContextCompat
 import com.pixelprocam.app.processing.RawStackerNative
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -1543,13 +1552,12 @@ class PixelCameraEngine(
 
     private var logicalBackId: String = "0"
     private var frontCameraId: String? = null
-    private var physicalWideId: String? = null
-    private var physicalUltrawideId: String? = null
-
     private var activeCameraId: String = "0"
     private var activeIsFront: Boolean = false
-    private lateinit var characteristics: CameraCharacteristics
+    private var characteristics: CameraCharacteristics? = null
     private var capabilities = CameraCapabilities()
+    private var availableFpsRanges: List<Range<Int>> = emptyList()
+    private var availableStabModes: Set<Int> = emptySet()
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
@@ -1566,7 +1574,6 @@ class PixelCameraEngine(
     private var jpegReader: ImageReader? = null
     private var rawReader: ImageReader? = null
 
-    // Wide-latitude 100x RAW LOG, 64x LOG, and 14x FLAT tone curves
     private val rawLogCurve100: TonemapCurve by lazy { buildLogTonemapCurve(100.0, 0.03) }
     private val logCurve64: TonemapCurve by lazy { buildLogTonemapCurve(64.0, 0.02) }
     private val flatCurve14: TonemapCurve by lazy { buildLogTonemapCurve(14.0, 0.015) }
@@ -1595,127 +1602,106 @@ class PixelCameraEngine(
     fun estimateRemainingSeconds(bitrateBps: Int): Long =
         videoRecorder.estimateRemainingSeconds(bitrateBps)
 
-    fun readThermalStatusLabel(): String = when (powerManager.currentThermalStatus) {
-        PowerManager.THERMAL_STATUS_NONE -> "COOL"
-        PowerManager.THERMAL_STATUS_LIGHT -> "WARM"
-        PowerManager.THERMAL_STATUS_MODERATE -> "HOT"
-        PowerManager.THERMAL_STATUS_SEVERE -> "THROTTLE"
-        PowerManager.THERMAL_STATUS_CRITICAL,
-        PowerManager.THERMAL_STATUS_EMERGENCY,
-        PowerManager.THERMAL_STATUS_SHUTDOWN -> "OVERHEAT"
-        else -> "OK"
-    }
+    fun readThermalStatusLabel(): String = runCatching {
+        when (powerManager.currentThermalStatus) {
+            PowerManager.THERMAL_STATUS_NONE -> "COOL"
+            PowerManager.THERMAL_STATUS_LIGHT -> "WARM"
+            PowerManager.THERMAL_STATUS_MODERATE -> "HOT"
+            PowerManager.THERMAL_STATUS_SEVERE -> "THROTTLE"
+            PowerManager.THERMAL_STATUS_CRITICAL,
+            PowerManager.THERMAL_STATUS_EMERGENCY,
+            PowerManager.THERMAL_STATUS_SHUTDOWN -> "OVERHEAT"
+            else -> "OK"
+        }
+    }.getOrDefault("OK")
 
-    @SuppressLint("MissingPermission")
     fun start(surface: Surface, initialState: CameraUiState) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            onStatusMessage("Camera permission required")
+            return
+        }
         stop()
         previewSurface = surface
         currentState = initialState
         activeExtensionMode = initialState.extensionMode
 
-        bgThread = HandlerThread("MjCamBg").also { it.start() }
-        bgHandler = Handler(bgThread!!.looper)
+        val thread = HandlerThread("MjCamBg").also { it.start() }
+        val handler = Handler(thread.looper)
+        bgThread = thread
+        bgHandler = handler
 
-        discoverCameras()
-        openSelectedCamera(initialState)
+        handler.post {
+            runCatching {
+                discoverCameras()
+                openSelectedCamera(initialState)
+            }.onFailure { err ->
+                onStatusMessage("Camera init failed: ${err.message}")
+            }
+        }
     }
 
     private fun discoverCameras() {
-        var backLogical: String? = null
+        val ids = cameraManager.cameraIdList
+        if (ids.isEmpty()) error("No cameras found")
+        var backId: String? = null
         var frontId: String? = null
-
-        for (id in cameraManager.cameraIdList) {
+        for (id in ids) {
             val c = cameraManager.getCameraCharacteristics(id)
             val facing = c.get(CameraCharacteristics.LENS_FACING)
-            if (facing == CameraCharacteristics.LENS_FACING_BACK && backLogical == null) {
-                backLogical = id
+            if (facing == CameraCharacteristics.LENS_FACING_BACK && backId == null) {
+                backId = id
             } else if (facing == CameraCharacteristics.LENS_FACING_FRONT && frontId == null) {
                 frontId = id
             }
         }
-        logicalBackId = backLogical ?: cameraManager.cameraIdList.first()
+        logicalBackId = backId ?: ids.first()
         frontCameraId = frontId
-
-        physicalWideId = null
-        physicalUltrawideId = null
-        val backChars = cameraManager.getCameraCharacteristics(logicalBackId)
-        val physEntries = backChars.physicalCameraIds.mapNotNull { pid ->
-            runCatching {
-                val pc = cameraManager.getCameraCharacteristics(pid)
-                val focal = pc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
-                pid to focal
-            }.getOrNull()
-        }.sortedBy { it.second }
-
-        if (physEntries.size >= 2) {
-            physicalUltrawideId = physEntries.first().first
-            physicalWideId = physEntries.last().first
-        }
     }
 
     @SuppressLint("MissingPermission")
     private fun openSelectedCamera(state: CameraUiState) {
-        val targetId = resolveTargetCameraId(state)
+        // Strictly open only verified IDs present in cameraManager.cameraIdList
+        val targetId = if (state.lens == LensChoice.FRONT && frontCameraId != null) {
+            frontCameraId!!
+        } else {
+            logicalBackId
+        }
         activeCameraId = targetId
         activeIsFront = (targetId == frontCameraId)
 
-        characteristics = cameraManager.getCameraCharacteristics(activeCameraId)
-        capabilities = extractCapabilities(characteristics)
+        val chars = cameraManager.getCameraCharacteristics(activeCameraId)
+        characteristics = chars
+        availableFpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.toList().orEmpty()
+        availableStabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toSet().orEmpty()
+        capabilities = extractCapabilities(chars)
         onCapabilitiesLoaded(capabilities)
 
-        setupImageReaders()
+        setupImageReaders(chars)
 
-        cameraManager.openCamera(activeCameraId, object : CameraDevice.StateCallback() {
-            override fun onOpened(device: CameraDevice) {
-                cameraDevice = device
-                if (activeExtensionMode != ExtensionMode.OFF && !activeIsFront) {
-                    createExtensionSession(activeExtensionMode)
-                } else {
-                    createSession()
+        runCatching {
+            cameraManager.openCamera(activeCameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    cameraDevice = device
+                    if (activeExtensionMode != ExtensionMode.OFF && !activeIsFront) {
+                        createExtensionSession(activeExtensionMode)
+                    } else {
+                        createSession(includeRaw = capabilities.supportsRaw)
+                    }
                 }
-            }
 
-            override fun onDisconnected(device: CameraDevice) {
-                device.close()
-                cameraDevice = null
-            }
+                override fun onDisconnected(device: CameraDevice) {
+                    device.close()
+                    cameraDevice = null
+                }
 
-            override fun onError(device: CameraDevice, error: Int) {
-                device.close()
-                cameraDevice = null
-                if (activeCameraId != logicalBackId && !activeIsFront) {
-                    activeCameraId = logicalBackId
-                    bgHandler?.post { openFallbackLogical() }
-                } else {
+                override fun onError(device: CameraDevice, error: Int) {
+                    device.close()
+                    cameraDevice = null
                     onStatusMessage("Camera error: $error")
                 }
-            }
-        }, bgHandler)
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun openFallbackLogical() {
-        characteristics = cameraManager.getCameraCharacteristics(logicalBackId)
-        capabilities = extractCapabilities(characteristics)
-        onCapabilitiesLoaded(capabilities)
-        setupImageReaders()
-        cameraManager.openCamera(logicalBackId, object : CameraDevice.StateCallback() {
-            override fun onOpened(device: CameraDevice) {
-                cameraDevice = device
-                createSession()
-            }
-            override fun onDisconnected(device: CameraDevice) { device.close(); cameraDevice = null }
-            override fun onError(device: CameraDevice, error: Int) { device.close(); cameraDevice = null }
-        }, bgHandler)
-    }
-
-    private fun resolveTargetCameraId(state: CameraUiState): String {
-        if (state.lens == LensChoice.FRONT && frontCameraId != null) return frontCameraId!!
-        if (!state.lockPhysicalLens) return logicalBackId
-        return when (state.lens) {
-            LensChoice.ULTRAWIDE -> physicalUltrawideId ?: logicalBackId
-            LensChoice.WIDE, LensChoice.TELE_CROP -> physicalWideId ?: logicalBackId
-            LensChoice.FRONT -> frontCameraId ?: logicalBackId
+            }, bgHandler)
+        }.onFailure { err ->
+            onStatusMessage("Open camera failed: ${err.message}")
         }
     }
 
@@ -1725,18 +1711,24 @@ class PixelCameraEngine(
             return
         }
         currentState = newState
-        val neededId = resolveTargetCameraId(newState)
+        val neededId = if (newState.lens == LensChoice.FRONT && frontCameraId != null) {
+            frontCameraId!!
+        } else {
+            logicalBackId
+        }
         if (neededId != activeCameraId) {
             val surf = previewSurface ?: return
             bgHandler?.post {
-                closeActiveSessions()
-                runCatching { cameraDevice?.close() }
-                cameraDevice = null
-                runCatching { jpegReader?.close() }
-                runCatching { rawReader?.close() }
-                jpegReader = null; rawReader = null
-                previewSurface = surf
-                openSelectedCamera(newState)
+                runCatching {
+                    closeActiveSessions()
+                    runCatching { cameraDevice?.close() }
+                    cameraDevice = null
+                    runCatching { jpegReader?.close() }
+                    runCatching { rawReader?.close() }
+                    jpegReader = null; rawReader = null
+                    previewSurface = surf
+                    openSelectedCamera(newState)
+                }.onFailure { onStatusMessage("Switch lens failed: ${it.message}") }
             }
         } else {
             updateSettings(newState)
@@ -1745,16 +1737,19 @@ class PixelCameraEngine(
 
     fun updateSettings(state: CameraUiState) {
         currentState = state
-        if (activeExtensionMode != ExtensionMode.OFF) {
-            applyExtensionPreview()
-        } else {
-            applyRepeatingPreview()
+        bgHandler?.post {
+            if (activeExtensionMode != ExtensionMode.OFF) {
+                applyExtensionPreview()
+            } else {
+                applyRepeatingPreview()
+            }
         }
     }
 
     fun triggerTouchFocus(normX: Float, normY: Float, lockAeAf: Boolean) {
         if (isHighSpeedSession) return
-        val activeRect = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val chars = characteristics ?: return
+        val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
         val w = activeRect.width()
         val h = activeRect.height()
         val (sx, sy) = when (displayRotationDeg) {
@@ -1778,16 +1773,18 @@ class PixelCameraEngine(
             val device = cameraDevice ?: return@post
             val session = captureSession ?: return@post
             val preview = previewSurface ?: return@post
-            val builder = device.createCaptureRequest(
-                if (isRecordingSession) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
-            ).apply {
-                addTarget(preview)
-                if (isRecordingSession) videoRecordSurface?.let { addTarget(it) }
-                applyManualParams(this, currentState)
-                set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            runCatching {
+                val builder = device.createCaptureRequest(
+                    if (isRecordingSession) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+                ).apply {
+                    addTarget(preview)
+                    if (isRecordingSession) videoRecordSurface?.let { addTarget(it) }
+                    applyManualParams(this, currentState)
+                    set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                }
+                session.capture(builder.build(), null, bgHandler)
+                applyRepeatingPreview()
             }
-            runCatching { session.capture(builder.build(), null, bgHandler) }
-            applyRepeatingPreview()
         }
     }
 
@@ -1798,7 +1795,7 @@ class PixelCameraEngine(
         bgHandler?.post {
             closeActiveSessions()
             if (mode == ExtensionMode.OFF) {
-                createSession()
+                createSession(includeRaw = capabilities.supportsRaw)
                 onStatusMessage("MJ Cam Pro Ready")
             } else {
                 createExtensionSession(mode)
@@ -1807,10 +1804,12 @@ class PixelCameraEngine(
     }
 
     fun capturePhoto() {
-        when {
-            activeExtensionMode != ExtensionMode.OFF -> captureExtensionPhoto()
-            currentState.rawBurstStack && capabilities.supportsRaw -> captureRawBurstStack()
-            else -> captureSinglePhoto()
+        bgHandler?.post {
+            when {
+                activeExtensionMode != ExtensionMode.OFF -> captureExtensionPhoto()
+                currentState.rawBurstStack && capabilities.supportsRaw && rawReader != null -> captureRawBurstStack()
+                else -> captureSinglePhoto()
+            }
         }
     }
 
@@ -1828,9 +1827,10 @@ class PixelCameraEngine(
     }
 
     private fun startHighSpeed120Recording(device: CameraDevice, preview: Surface, state: CameraUiState) {
-        val hsConfig = pickHighSpeed120Config()
+        val chars = characteristics ?: return
+        val hsConfig = pickHighSpeed120Config(chars)
         if (hsConfig == null) {
-            onStatusMessage("120fps HS not supported on this lens (switch to 24mm 1x)")
+            onStatusMessage("120fps HS not supported on this lens")
             return
         }
         val (hsSize, hsRange) = hsConfig
@@ -1877,7 +1877,7 @@ class PixelCameraEngine(
                                 activeHighSpeedRange = null
                                 videoRecorder.release()
                                 onStatusMessage("120fps start failed: ${e.message}")
-                                createSession()
+                                createSession(includeRaw = capabilities.supportsRaw)
                             }
                         }
 
@@ -1886,8 +1886,8 @@ class PixelCameraEngine(
                             isHighSpeedSession = false
                             activeHighSpeedRange = null
                             videoRecorder.release()
-                            onStatusMessage("120fps HS session failed on this lens")
-                            createSession()
+                            onStatusMessage("120fps HS session rejected")
+                            createSession(includeRaw = capabilities.supportsRaw)
                         }
                     }
                 )
@@ -1897,15 +1897,15 @@ class PixelCameraEngine(
                 isHighSpeedSession = false
                 activeHighSpeedRange = null
                 videoRecorder.release()
-                onStatusMessage("120fps setup error: ${e.message}")
-                createSession()
+                onStatusMessage("120fps error: ${e.message}")
+                createSession(includeRaw = capabilities.supportsRaw)
             }
         }
     }
 
     private fun startStandardVideoRecording(device: CameraDevice, preview: Surface, state: CameraUiState) {
-        val (videoSize, actualFps) = pickVideoSizeAndFps(state.videoResolution, state.videoFps.fps)
-        // HLG10 on Pixel 7 is most reliable at 24/30fps; auto-safe fallback if needed
+        val chars = characteristics ?: return
+        val (videoSize, actualFps) = pickVideoSizeAndFps(chars, state.videoResolution, state.videoFps.fps)
         val useHlg10 = state.videoProfile == VideoProfile.HLG10 && capabilities.supportsHlg10
         val profileTag = if (useHlg10) "HLG10" else state.videoProfile.label
         val orientHint = computeRecordingOrientationHint(state.lockLandscape169)
@@ -1938,7 +1938,7 @@ class PixelCameraEngine(
 
                 if (useHlg10) {
                     recordOut.dynamicRangeProfile = DynamicRangeProfiles.HLG10
-                    val profiles = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+                    val profiles = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
                     val constraints = profiles?.getProfileCaptureRequestConstraints(DynamicRangeProfiles.HLG10) ?: emptySet()
                     previewOut.dynamicRangeProfile =
                         if (DynamicRangeProfiles.STANDARD in constraints) DynamicRangeProfiles.STANDARD
@@ -1961,15 +1961,15 @@ class PixelCameraEngine(
                                 isRecordingSession = false
                                 videoRecorder.release()
                                 onStatusMessage("Record start failed: ${e.message}")
-                                createSession()
+                                createSession(includeRaw = capabilities.supportsRaw)
                             }
                         }
 
                         override fun onConfigureFailed(session: CameraCaptureSession) {
                             isRecordingSession = false
                             videoRecorder.release()
-                            onStatusMessage("Session rejected ${videoSize.width}x${videoSize.height} ${actualFps}p $profileTag")
-                            createSession()
+                            onStatusMessage("Session rejected ${videoSize.width}x${videoSize.height} ${actualFps}p")
+                            createSession(includeRaw = capabilities.supportsRaw)
                         }
                     }
                 )
@@ -1978,7 +1978,7 @@ class PixelCameraEngine(
                 isRecordingSession = false
                 videoRecorder.release()
                 onStatusMessage("Video setup error: ${e.message}")
-                createSession()
+                createSession(includeRaw = capabilities.supportsRaw)
             }
         }
     }
@@ -1996,7 +1996,7 @@ class PixelCameraEngine(
             videoRecordSurface = null
 
             onStatusMessage(if (saved) "Saved Take ${currentState.slate.take} to DCIM/MJCam" else "Clip too short (discarded)")
-            createSession()
+            createSession(includeRaw = capabilities.supportsRaw)
         }
     }
 
@@ -2039,7 +2039,7 @@ class PixelCameraEngine(
 
     private fun computeRecordingOrientationHint(lockLandscape169: Boolean): Int {
         if (lockLandscape169) return 0
-        val sensorOrient = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val sensorOrient = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         return if (activeIsFront) {
             (sensorOrient + displayRotationDeg) % 360
         } else {
@@ -2048,7 +2048,7 @@ class PixelCameraEngine(
     }
 
     private fun computeJpegOrientation(): Int {
-        val sensorOrient = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val sensorOrient = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         return if (activeIsFront) {
             (sensorOrient + displayRotationDeg) % 360
         } else {
@@ -2063,8 +2063,8 @@ class PixelCameraEngine(
         else -> ExifInterface.ORIENTATION_NORMAL
     }
 
-    private fun setupImageReaders() {
-        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+    private fun setupImageReaders(chars: CameraCharacteristics) {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
 
         val jpegSize = map.getOutputSizes(ImageFormat.JPEG)
             ?.maxByOrNull { it.width * it.height } ?: return
@@ -2109,12 +2109,16 @@ class PixelCameraEngine(
         }
     }
 
-    private fun createSession() {
+    private fun createSession(includeRaw: Boolean) {
         val device = cameraDevice ?: return
         val preview = previewSurface ?: return
+        if (!preview.isValid) return
+
         val outputs = mutableListOf(OutputConfiguration(preview))
         jpegReader?.surface?.let { outputs.add(OutputConfiguration(it)) }
-        rawReader?.surface?.let { outputs.add(OutputConfiguration(it)) }
+        if (includeRaw) {
+            rawReader?.surface?.let { outputs.add(OutputConfiguration(it)) }
+        }
 
         val config = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
@@ -2126,11 +2130,24 @@ class PixelCameraEngine(
                     applyRepeatingPreview()
                 }
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    onStatusMessage("Camera session failed")
+                    if (includeRaw) {
+                        // Fallback cleanly to preview + JPEG if 3-stream RAW combo rejected
+                        createSession(includeRaw = false)
+                    } else {
+                        onStatusMessage("Camera session failed")
+                    }
                 }
             }
         )
-        device.createCaptureSession(config)
+        runCatching {
+            device.createCaptureSession(config)
+        }.onFailure { err ->
+            if (includeRaw) {
+                createSession(includeRaw = false)
+            } else {
+                onStatusMessage("Session error: ${err.message}")
+            }
+        }
     }
 
     private fun createExtensionSession(mode: ExtensionMode) {
@@ -2157,13 +2174,13 @@ class PixelCameraEngine(
                 override fun onConfigureFailed(session: CameraExtensionSession) {
                     activeExtensionMode = ExtensionMode.OFF
                     onStatusMessage("${mode.label} unsupported, back to Pro")
-                    createSession()
+                    createSession(includeRaw = capabilities.supportsRaw)
                 }
             }
         )
         runCatching { device.createExtensionSession(config) }.onFailure {
             activeExtensionMode = ExtensionMode.OFF
-            createSession()
+            createSession(includeRaw = capabilities.supportsRaw)
         }
     }
 
@@ -2171,16 +2188,17 @@ class PixelCameraEngine(
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val preview = previewSurface ?: return
+        if (!preview.isValid) return
         val state = currentState
 
-        val template = if (isRecordingSession) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
-        val builder = device.createCaptureRequest(template).apply {
-            addTarget(preview)
-            if (isRecordingSession) videoRecordSurface?.let { addTarget(it) }
-            applyManualParams(this, state)
-        }
-
         runCatching {
+            val template = if (isRecordingSession) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+            val builder = device.createCaptureRequest(template).apply {
+                addTarget(preview)
+                if (isRecordingSession) videoRecordSurface?.let { addTarget(it) }
+                applyManualParams(this, state)
+            }
+
             if (isHighSpeedSession && session is CameraConstrainedHighSpeedCaptureSession) {
                 val burstList = session.createHighSpeedRequestList(builder.build())
                 session.setRepeatingBurst(burstList, null, bgHandler)
@@ -2194,11 +2212,11 @@ class PixelCameraEngine(
         val device = cameraDevice ?: return
         val extSession = extensionSession ?: return
         val preview = previewSurface ?: return
-        val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-            addTarget(preview)
-            set(CaptureRequest.CONTROL_ZOOM_RATIO, currentState.zoomRatio.coerceIn(capabilities.minZoom, capabilities.maxZoom))
-        }
         runCatching {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(preview)
+                set(CaptureRequest.CONTROL_ZOOM_RATIO, currentState.zoomRatio.coerceIn(capabilities.minZoom, capabilities.maxZoom))
+            }
             extSession.setRepeatingRequest(builder.build(), cameraExecutor, object : CameraExtensionSession.ExtensionCaptureCallback() {})
         }
     }
@@ -2209,47 +2227,51 @@ class PixelCameraEngine(
         val jpegSurf = jpegReader?.surface ?: return
         val state = currentState
 
-        val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-            addTarget(jpegSurf)
-            if (state.captureRaw && capabilities.supportsRaw) {
-                rawReader?.surface?.let { addTarget(it) }
-            }
-            applyManualParams(this, state)
-            set(CaptureRequest.JPEG_QUALITY, 98.toByte())
-            set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation())
-        }
-
-        session.capture(captureBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
-            override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+        runCatching {
+            val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(jpegSurf)
                 if (state.captureRaw && capabilities.supportsRaw) {
-                    val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
-                    synchronized(rawLock) {
-                        pendingRawResults[ts] = result
-                        tryFlushDngLocked(ts)
+                    rawReader?.surface?.let { addTarget(it) }
+                }
+                applyManualParams(this, state)
+                set(CaptureRequest.JPEG_QUALITY, 98.toByte())
+                set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation())
+            }
+
+            session.capture(captureBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                    if (state.captureRaw && capabilities.supportsRaw) {
+                        val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                        synchronized(rawLock) {
+                            pendingRawResults[ts] = result
+                            tryFlushDngLocked(ts)
+                        }
                     }
                 }
-            }
-        }, bgHandler)
+            }, bgHandler)
+        }.onFailure { onStatusMessage("Capture failed: ${it.message}") }
     }
 
     private fun captureExtensionPhoto() {
         val device = cameraDevice ?: return
         val extSession = extensionSession ?: return
         val jpegSurf = jpegReader?.surface ?: return
-        val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-            addTarget(jpegSurf)
-            set(CaptureRequest.CONTROL_ZOOM_RATIO, currentState.zoomRatio.coerceIn(capabilities.minZoom, capabilities.maxZoom))
-            set(CaptureRequest.JPEG_QUALITY, 98.toByte())
-            set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation())
+        runCatching {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(jpegSurf)
+                set(CaptureRequest.CONTROL_ZOOM_RATIO, currentState.zoomRatio.coerceIn(capabilities.minZoom, capabilities.maxZoom))
+                set(CaptureRequest.JPEG_QUALITY, 98.toByte())
+                set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation())
+            }
+            extSession.capture(builder.build(), cameraExecutor, object : CameraExtensionSession.ExtensionCaptureCallback() {
+                override fun onCaptureProcessProgressed(session: CameraExtensionSession, request: CaptureRequest, progress: Int) {
+                    onStatusMessage("${activeExtensionMode.label}: $progress%")
+                }
+                override fun onCaptureFailed(session: CameraExtensionSession, request: CaptureRequest) {
+                    onStatusMessage("${activeExtensionMode.label} failed")
+                }
+            })
         }
-        extSession.capture(builder.build(), cameraExecutor, object : CameraExtensionSession.ExtensionCaptureCallback() {
-            override fun onCaptureProcessProgressed(session: CameraExtensionSession, request: CaptureRequest, progress: Int) {
-                onStatusMessage("${activeExtensionMode.label}: $progress%")
-            }
-            override fun onCaptureFailed(session: CameraExtensionSession, request: CaptureRequest) {
-                onStatusMessage("${activeExtensionMode.label} failed")
-            }
-        })
     }
 
     private fun captureRawBurstStack() {
@@ -2269,26 +2291,31 @@ class PixelCameraEngine(
 
         onStatusMessage("Shooting $burstTargetCount-frame RAW+ burst...")
         val orient = computeJpegOrientation()
-        val requests = (0 until burstTargetCount).map { index ->
-            device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(rawSurf)
-                if (index == 0) addTarget(jpegSurf)
-                applyManualParams(this, state)
-                set(CaptureRequest.JPEG_QUALITY, 96.toByte())
-                set(CaptureRequest.JPEG_ORIENTATION, orient)
-            }.build()
-        }
+        runCatching {
+            val requests = (0 until burstTargetCount).map { index ->
+                device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(rawSurf)
+                    if (index == 0) addTarget(jpegSurf)
+                    applyManualParams(this, state)
+                    set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                    set(CaptureRequest.JPEG_ORIENTATION, orient)
+                }.build()
+            }
 
-        session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
-            override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-                synchronized(rawLock) {
-                    if (burstRefResult == null) {
-                        burstRefResult = result
-                        tryFinalizeBurstLocked()
+            session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                    synchronized(rawLock) {
+                        if (burstRefResult == null) {
+                            burstRefResult = result
+                            tryFinalizeBurstLocked()
+                        }
                     }
                 }
-            }
-        }, bgHandler)
+            }, bgHandler)
+        }.onFailure {
+            isBurstInProgress = false
+            onStatusMessage("RAW+ burst failed: ${it.message}")
+        }
     }
 
     private fun handleBurstRawImage(image: Image) {
@@ -2329,15 +2356,19 @@ class PixelCameraEngine(
         }
     }
 
+    private fun chooseSafeFpsRange(requestedFps: Int): Range<Int>? {
+        if (availableFpsRanges.isEmpty()) return null
+        val target = requestedFps.coerceAtMost(60)
+        return availableFpsRanges.firstOrNull { it.lower == target && it.upper == target }
+            ?: availableFpsRanges.firstOrNull { it.upper == target }
+            ?: availableFpsRanges.firstOrNull { it.lower == 30 && it.upper == 30 }
+            ?: availableFpsRanges.maxByOrNull { it.upper }
+    }
+
     private fun applyManualParams(builder: CaptureRequest.Builder, state: CameraUiState) {
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
 
-        val effectiveZoom = if (state.lockPhysicalLens && activeCameraId != logicalBackId) {
-            state.zoomRatio.coerceAtLeast(1.0f)
-        } else {
-            state.zoomRatio
-        }
-        val clampedZoom = effectiveZoom.coerceIn(capabilities.minZoom, capabilities.maxZoom)
+        val clampedZoom = state.zoomRatio.coerceIn(capabilities.minZoom, capabilities.maxZoom)
         builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
 
         builder.set(
@@ -2348,24 +2379,30 @@ class PixelCameraEngine(
         if (state.captureType == CaptureType.VIDEO) {
             if (isHighSpeedSession && activeHighSpeedRange != null) {
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activeHighSpeedRange!!)
-                builder.set(
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-                )
+                if (CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF in availableStabModes) {
+                    builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                }
             } else {
-                // Cap idle preview to 60fps max; 120fps engages high-speed session on record
-                val previewFps = state.videoFps.fps.coerceAtMost(60)
-                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(previewFps, previewFps))
+                chooseSafeFpsRange(state.videoFps.fps)?.let {
+                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                }
 
-                val stabMode = when (state.stabilization) {
+                val desiredStab = when (state.stabilization) {
                     StabilizationMode.OFF -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                     StabilizationMode.STANDARD -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
                     StabilizationMode.CINEMA -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
                 }
-                builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stabMode)
+                val safeStab = when {
+                    desiredStab in availableStabModes -> desiredStab
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON in availableStabModes && state.stabilization != StabilizationMode.OFF ->
+                        CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF in availableStabModes ->
+                        CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                    else -> null
+                }
+                safeStab?.let { builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, it) }
             }
 
-            // RAW LOG / LOG / FLAT tone curves
             if (capabilities.supportsTonemapCurve && state.videoProfile != VideoProfile.HLG10) {
                 when (state.videoProfile) {
                     VideoProfile.RAW_LOG -> {
@@ -2384,7 +2421,6 @@ class PixelCameraEngine(
                 }
             }
 
-            // RAW LOG always bypasses ISP sharpening, noise reduction, and aberration filters
             val rawBypass = state.videoProfile == VideoProfile.RAW_LOG || state.deSharpen
             if (rawBypass) {
                 if (capabilities.supportsEdgeOff) {
@@ -2413,7 +2449,6 @@ class PixelCameraEngine(
         } else {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, state.iso.coerceIn(capabilities.minIso, capabilities.maxIso))
-            // Clamp exposure time to never exceed 1/FPS frame duration during video
             val maxFrameExpNs = if (state.captureType == CaptureType.VIDEO) {
                 (1_000_000_000L / state.videoFps.fps.toLong()).coerceAtLeast(capabilities.minExposureNs)
             } else {
@@ -2427,7 +2462,7 @@ class PixelCameraEngine(
         }
 
         val focusDist = state.focusDistance
-        if (focusDist == null || capabilities.minFocusDistance <= 0f) {
+        if (focusDist == null || capabilities.minFocusDistance <= 0f || clampedZoom < 0.95f) {
             val afMode = if (state.aeAfLocked) {
                 CameraMetadata.CONTROL_AF_MODE_AUTO
             } else if (state.captureType == CaptureType.VIDEO) {
@@ -2465,9 +2500,9 @@ class PixelCameraEngine(
         return TonemapCurve(pts, pts, pts)
     }
 
-    private fun pickHighSpeed120Config(): Pair<Size, Range<Int>>? {
-        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
-        val hsSizes = map.highSpeedVideoSizes?.toList().orEmpty()
+    private fun pickHighSpeed120Config(chars: CameraCharacteristics): Pair<Size, Range<Int>>? {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
+        val hsSizes = runCatching { map.highSpeedVideoSizes?.toList().orEmpty() }.getOrDefault(emptyList())
         if (hsSizes.isEmpty()) return null
 
         val candidates = hsSizes.mapNotNull { sz ->
@@ -2480,14 +2515,13 @@ class PixelCameraEngine(
         }
         if (candidates.isEmpty()) return null
 
-        // Prefer 1920x1080 (matches our SurfaceTexture default size cleanly), else largest <= 1920
         return candidates.firstOrNull { it.first.width == 1920 && it.first.height == 1080 }
             ?: candidates.filter { it.first.width <= 1920 }.maxByOrNull { it.first.width * it.first.height }
             ?: candidates.maxByOrNull { it.first.width * it.first.height }
     }
 
-    private fun pickVideoSizeAndFps(res: VideoResolution, requestedFps: Int): Pair<Size, Int> {
-        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+    private fun pickVideoSizeAndFps(chars: CameraCharacteristics, res: VideoResolution, requestedFps: Int): Pair<Size, Int> {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?: return Size(1920, 1080) to requestedFps.coerceAtMost(60)
         val sizes = map.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
         val maxDurationForFps = (1_050_000_000L / requestedFps.coerceAtLeast(1))
@@ -2518,13 +2552,11 @@ class PixelCameraEngine(
                         abs((it.width.toFloat() / it.height) - (4f / 3f)) < 0.08f &&
                         it.width <= 4096
                 }
-                // Pick largest 4:3 Open Gate stream that genuinely supports the requested FPS (e.g. 60fps)
                 val matchAtFps = fourByThree.filter { supportsFps(it) }
                     .maxByOrNull { it.width * it.height }
                 if (matchAtFps != null) {
                     matchAtFps to requestedFps
                 } else {
-                    // Fallback: full-res Open Gate at 30fps
                     val largestOpenGate = fourByThree.maxByOrNull { it.width * it.height }
                         ?: sizes.firstOrNull { it.width == 3840 && it.height == 2160 }
                         ?: Size(1920, 1080)
@@ -2561,6 +2593,7 @@ class PixelCameraEngine(
     }
 
     private fun saveDngToMediaStore(image: Image, result: TotalCaptureResult) {
+        val chars = characteristics ?: return
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "${currentState.slate.filePrefix()}_$stamp.dng")
@@ -2569,7 +2602,7 @@ class PixelCameraEngine(
         }
         val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
         context.contentResolver.openOutputStream(uri)?.use { out ->
-            DngCreator(characteristics, result).use { creator ->
+            DngCreator(chars, result).use { creator ->
                 creator.setOrientation(exifOrientationFromDegrees(computeJpegOrientation()))
                 creator.writeImage(out, image)
             }
@@ -2577,6 +2610,7 @@ class PixelCameraEngine(
     }
 
     private fun saveStackedDngToMediaStore(rawBuffer: ByteBuffer, size: Size, result: TotalCaptureResult) {
+        val chars = characteristics ?: return
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "${currentState.slate.filePrefix()}_STACK6_$stamp.dng")
@@ -2585,7 +2619,7 @@ class PixelCameraEngine(
         }
         val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
         context.contentResolver.openOutputStream(uri)?.use { out ->
-            DngCreator(characteristics, result).use { creator ->
+            DngCreator(chars, result).use { creator ->
                 creator.setOrientation(exifOrientationFromDegrees(computeJpegOrientation()))
                 creator.writeByteBuffer(out, size, rawBuffer, 0L)
             }
@@ -2606,7 +2640,7 @@ class PixelCameraEngine(
         val edgeModes = c.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.toSet() ?: emptySet()
         val nrModes = c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toSet() ?: emptySet()
         val abModes = c.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES)?.toSet() ?: emptySet()
-        val hs120 = pickHighSpeed120Config()
+        val hs120 = pickHighSpeed120Config(c)
         val extSupported = runCatching {
             cameraManager.getCameraExtensionCharacteristics(logicalBackId).supportedExtensions
         }.getOrDefault(emptyList())
@@ -2635,7 +2669,6 @@ class PixelCameraEngine(
             supportsUnprocessedAudio = videoRecorder.supportsUnprocessedAudio,
             supportsNightExtension = CameraExtensionCharacteristics.EXTENSION_NIGHT in extSupported,
             supportsHdrExtension = CameraExtensionCharacteristics.EXTENSION_HDR in extSupported,
-            hasUltrawidePhysical = physicalUltrawideId != null,
             hasFrontCamera = frontCameraId != null
         )
     }
@@ -2679,6 +2712,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -2730,6 +2764,9 @@ fun BlackmagicCameraApp(
     remainingSeconds: Long,
     audioInputs: List<AudioInputOption>,
     mediaItems: List<MediaClipItem>,
+    lastCrashLog: String?,
+    onCopyCrash: (String) -> Unit,
+    onDismissCrash: () -> Unit,
     onSurfaceReady: (android.view.Surface) -> Unit,
     onHistogramUpdate: (FloatArray) -> Unit,
     onStateChange: (CameraUiState) -> Unit,
@@ -2795,7 +2832,6 @@ fun BlackmagicCameraApp(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // 1. PERSISTENT FULL-BLEED OPENGL VIEWFINDER
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -2869,7 +2905,6 @@ fun BlackmagicCameraApp(
             }
         }
 
-        // 2. MJ CAM BLACKMAGIC HUD OVERLAY
         if (state.activeTab == AppTab.CAMERA) {
             if (!state.hudVisible) {
                 Box(
@@ -2901,7 +2936,6 @@ fun BlackmagicCameraApp(
                     modifier = Modifier.align(Alignment.TopCenter)
                 )
 
-                // TOP-LEFT TAPPABLE FORMAT / RAW LOG / LUT BADGES
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -2934,6 +2968,9 @@ fun BlackmagicCameraApp(
                             }
                         }
                     )
+                    if (state.statusBanner.isNotBlank()) {
+                        BadgePill(text = state.statusBanner, color = Color.LightGray)
+                    }
                     if (state.lutEnabled && activeLut != null) {
                         BadgePill(
                             text = "LUT: ${state.lutName} ${(state.lutIntensity * 100).toInt()}%",
@@ -2946,7 +2983,6 @@ fun BlackmagicCameraApp(
                     }
                 }
 
-                // INLINE INTERACTIVE PALETTE DRAWER
                 if (state.activePalette != ActivePalette.NONE) {
                     BlackmagicPaletteDrawer(
                         state = state,
@@ -2964,7 +3000,6 @@ fun BlackmagicCameraApp(
                     )
                 }
 
-                // RIGHT RAIL
                 BlackmagicRightRail(
                     state = state,
                     capabilities = capabilities,
@@ -2982,7 +3017,6 @@ fun BlackmagicCameraApp(
                     modifier = Modifier.align(Alignment.CenterEnd)
                 )
 
-                // BOTTOM INSTRUMENTS BAR
                 BlackmagicBottomBar(
                     state = state,
                     histogramBins = histogramBins,
@@ -3038,6 +3072,34 @@ fun BlackmagicCameraApp(
                 )
             }
         }
+
+        // Diagnostic Crash Guard overlay (only appears if a previous run crashed)
+        if (!lastCrashLog.isNullOrBlank()) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(16.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xF51A1214))
+                    .border(1.dp, BmdRecRed, RoundedCornerShape(10.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Previous Crash Report", color = BmdRecRed, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(
+                    text = lastCrashLog.take(600),
+                    color = Color.White,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    modifier = Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState())
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { onCopyCrash(lastCrashLog) }) { Text("Copy Error") }
+                    Button(onClick = onDismissCrash) { Text("Dismiss") }
+                }
+            }
+        }
     }
 }
 
@@ -3063,42 +3125,20 @@ private fun BlackmagicTopBar(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            BmdStatusTile(
-                label = "LENS",
-                value = state.lens.mmLabel,
-                active = state.activePalette == ActivePalette.LENS,
-                onClick = { onTogglePalette(ActivePalette.LENS) }
-            )
-            BmdStatusTile(
-                label = "FPS",
-                value = "${state.videoFps.fps}",
-                active = state.activePalette == ActivePalette.FPS,
-                onClick = { onTogglePalette(ActivePalette.FPS) }
-            )
+            BmdStatusTile("LENS", state.lens.mmLabel, state.activePalette == ActivePalette.LENS) { onTogglePalette(ActivePalette.LENS) }
+            BmdStatusTile("FPS", "${state.videoFps.fps}", state.activePalette == ActivePalette.FPS) { onTogglePalette(ActivePalette.FPS) }
             BmdStatusTile(
                 label = if (state.captureType == CaptureType.VIDEO && state.shutterAngleLock) "ANGLE" else "SHUTTER",
-                value = if (state.captureType == CaptureType.VIDEO && state.shutterAngleLock) {
-                    state.shutterAngle.label
-                } else {
-                    CameraStops.formatShutter(state.effectiveShutterNs)
-                },
+                value = if (state.captureType == CaptureType.VIDEO && state.shutterAngleLock) state.shutterAngle.label else CameraStops.formatShutter(state.effectiveShutterNs),
                 active = state.activePalette == ActivePalette.SHUTTER,
                 onClick = { onTogglePalette(ActivePalette.SHUTTER) }
             )
             if (isLandscape) {
-                BmdStatusTile(
-                    label = "IRIS",
-                    value = "f/%.1f".format(capabilities.aperture),
-                    active = false,
-                    onClick = {}
-                )
+                BmdStatusTile("IRIS", "f/%.1f".format(capabilities.aperture), false) {}
             }
         }
 
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(horizontal = 8.dp)
-        ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 8.dp)) {
             Text(
                 text = "MJ CAM • ${state.slate.projectName} S${state.slate.scene} T${state.slate.take}",
                 color = if (state.isRecording) BmdRecRed else Color.Gray,
@@ -3126,19 +3166,9 @@ private fun BlackmagicTopBar(
                 active = state.activePalette == ActivePalette.ISO,
                 onClick = { onTogglePalette(ActivePalette.ISO) }
             )
-            BmdStatusTile(
-                label = "WB",
-                value = CameraStops.formatWb(state.wbKelvin),
-                active = state.activePalette == ActivePalette.WB,
-                onClick = { onTogglePalette(ActivePalette.WB) }
-            )
+            BmdStatusTile("WB", CameraStops.formatWb(state.wbKelvin), state.activePalette == ActivePalette.WB) { onTogglePalette(ActivePalette.WB) }
             if (isLandscape) {
-                BmdStatusTile(
-                    label = "TINT",
-                    value = "%+d".format(state.wbTint),
-                    active = state.activePalette == ActivePalette.WB,
-                    onClick = { onTogglePalette(ActivePalette.WB) }
-                )
+                BmdStatusTile("TINT", "%+d".format(state.wbTint), state.activePalette == ActivePalette.WB) { onTogglePalette(ActivePalette.WB) }
             }
         }
     }
@@ -3182,38 +3212,26 @@ private fun BlackmagicRightRail(
             .clip(RoundedCornerShape(14.dp))
             .background(BmdPanel)
             .border(1.dp, BmdBorder, RoundedCornerShape(14.dp))
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 8.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        RailButton(
-            text = if (isVideo) "VID" else "PIC",
-            active = !isVideo,
-            onClick = {
-                if (!state.isRecording) {
-                    val next = if (isVideo) CaptureType.PHOTO else CaptureType.VIDEO
-                    onStateChange(state.copy(captureType = next, activePalette = ActivePalette.NONE))
-                }
+        RailButton(if (isVideo) "VID" else "PIC", !isVideo) {
+            if (!state.isRecording) {
+                val next = if (isVideo) CaptureType.PHOTO else CaptureType.VIDEO
+                onStateChange(state.copy(captureType = next, activePalette = ActivePalette.NONE))
             }
-        )
-
-        RailButton(
-            text = "MON",
-            active = state.activePalette == ActivePalette.MONITOR || state.focusPeaking || state.zebraStripes || state.falseColor,
-            onClick = { onTogglePalette(ActivePalette.MONITOR) }
-        )
-
-        RailButton(
-            text = if (state.focusDistance == null) "AF" else "MF",
-            active = state.activePalette == ActivePalette.RACK_FOCUS || state.focusDistance != null,
-            onClick = { onTogglePalette(ActivePalette.RACK_FOCUS) }
-        )
-
-        RailButton(
-            text = "%.1fx".format(state.zoomRatio),
-            active = state.activePalette == ActivePalette.ZOOM,
-            onClick = { onTogglePalette(ActivePalette.ZOOM) }
-        )
+        }
+        RailButton("MON", state.activePalette == ActivePalette.MONITOR || state.focusPeaking || state.zebraStripes || state.falseColor) {
+            onTogglePalette(ActivePalette.MONITOR)
+        }
+        RailButton(if (state.focusDistance == null) "AF" else "MF", state.activePalette == ActivePalette.RACK_FOCUS || state.focusDistance != null) {
+            onTogglePalette(ActivePalette.RACK_FOCUS)
+        }
+        RailButton("%.1fx".format(state.zoomRatio), state.activePalette == ActivePalette.ZOOM) {
+            onTogglePalette(ActivePalette.ZOOM)
+        }
 
         Box(
             modifier = Modifier
@@ -3259,25 +3277,19 @@ private fun BlackmagicRightRail(
                 }
             )
             if (capabilities.supportsNightExtension) {
-                RailButton(
-                    text = "NGT",
-                    active = state.extensionMode == ExtensionMode.NIGHT,
-                    onClick = {
-                        val next = if (state.extensionMode == ExtensionMode.NIGHT) ExtensionMode.OFF else ExtensionMode.NIGHT
-                        onExtensionChange(next)
-                    }
-                )
+                RailButton("NGT", state.extensionMode == ExtensionMode.NIGHT) {
+                    val next = if (state.extensionMode == ExtensionMode.NIGHT) ExtensionMode.OFF else ExtensionMode.NIGHT
+                    onExtensionChange(next)
+                }
             }
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 PresetMiniBtn("C1", state.mode == ShootMode.C1, { onLoadPreset(ShootMode.C1) }, { onSavePreset(ShootMode.C1) })
                 PresetMiniBtn("C2", state.mode == ShootMode.C2, { onLoadPreset(ShootMode.C2) }, { onSavePreset(ShootMode.C2) })
             }
-            RailButton(
-                text = if (state.torchOn) "LED*" else "LED",
-                active = state.torchOn,
-                onClick = { onStateChange(state.copy(torchOn = !state.torchOn)) }
-            )
+            RailButton(if (state.torchOn) "LED*" else "LED", state.torchOn) {
+                onStateChange(state.copy(torchOn = !state.torchOn))
+            }
         }
     }
 }
@@ -3334,9 +3346,7 @@ private fun BlackmagicBottomBar(
         if (state.showHistogram) {
             LiveHistogramWidget(
                 bins = histogramBins,
-                modifier = Modifier
-                    .width(if (isLandscape) 128.dp else 88.dp)
-                    .height(36.dp)
+                modifier = Modifier.width(if (isLandscape) 128.dp else 88.dp).height(36.dp)
             )
         }
 
@@ -3386,10 +3396,7 @@ private fun BlackmagicBottomBar(
 @Composable
 private fun BlackmagicTabBar(activeTab: AppTab, onSelectTab: (AppTab) -> Unit) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(Color(0xFF121316))
-            .padding(vertical = 8.dp),
+        modifier = Modifier.fillMaxWidth().background(Color(0xFF121316)).padding(vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceEvenly
     ) {
         AppTab.entries.forEach { tab ->
@@ -3474,10 +3481,7 @@ private fun BlackmagicPaletteDrawer(
                         }
                     }
                 }
-                Text(
-                    text = if (state.lockPhysicalLens) "Physical Lens Lock ON (no mid-recording switching)" else "Logical Multi-Cam",
-                    color = BmdGreen, fontSize = 10.sp
-                )
+                Text("Zoom & lens selection locks automatically during recording", color = BmdGreen, fontSize = 10.sp)
             }
 
             ActivePalette.FPS -> {
@@ -3514,13 +3518,7 @@ private fun BlackmagicPaletteDrawer(
                         ShutterAngle.entries.forEach { ang ->
                             PaletteChip(ang.label, state.shutterAngle == ang) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onStateChange(
-                                    state.copy(
-                                        shutterAngle = ang,
-                                        shutterNs = ang.shutterNs(state.videoFps.fps),
-                                        mode = ShootMode.M
-                                    )
-                                )
+                                onStateChange(state.copy(shutterAngle = ang, shutterNs = ang.shutterNs(state.videoFps.fps), mode = ShootMode.M))
                             }
                         }
                     } else {
@@ -3551,9 +3549,7 @@ private fun BlackmagicPaletteDrawer(
             ActivePalette.WB -> {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                     CameraStops.wbPresets.forEach { (name, k) ->
-                        PaletteChip(name, state.wbKelvin == k) {
-                            onStateChange(state.copy(wbKelvin = k))
-                        }
+                        PaletteChip(name, state.wbKelvin == k) { onStateChange(state.copy(wbKelvin = k)) }
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3620,7 +3616,7 @@ private fun BlackmagicPaletteDrawer(
                         onStateChange(state.copy(rackPoint3 = d, statusBanner = "Rack 3 set"))
                     })
                 }
-                if (capabilities.minFocusDistance > 0f) {
+                if (capabilities.minFocusDistance > 0f && state.zoomRatio >= 0.95f) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(CameraStops.formatFocus(state.focusDistance), color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.width(42.dp))
                         Slider(
@@ -3643,7 +3639,7 @@ private fun BlackmagicPaletteDrawer(
                     Slider(
                         value = state.zoomRatio.coerceIn(capabilities.minZoom, capabilities.maxZoom.coerceAtMost(8f)),
                         onValueChange = {
-                            if (!state.isRecording || !state.lockPhysicalLens) {
+                            if (!state.isRecording || !state.lockLensDuringRec) {
                                 onStateChange(state.copy(zoomRatio = it))
                             }
                         },
@@ -3758,10 +3754,7 @@ private fun MediaTabView(
 @Composable
 private fun SlateTabView(slate: SlateInfo, onUpdate: (SlateInfo) -> Unit) {
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("MJ CAM SLATE & METADATA", color = BmdAccent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
@@ -3810,10 +3803,7 @@ private fun SettingsTabView(
     onImportCubeLut: () -> Unit
 ) {
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text("MJ CAM RECORD SETTINGS", color = BmdAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -3865,8 +3855,8 @@ private fun SettingsTabView(
             }
         }
 
-        SettingSwitchRow("Lock Physical Lens (No mid-recording jump)", state.lockPhysicalLens) {
-            onStateChange(state.copy(lockPhysicalLens = it))
+        SettingSwitchRow("Lock Lens & Zoom During Recording", state.lockLensDuringRec) {
+            onStateChange(state.copy(lockLensDuringRec = it))
         }
         SettingSwitchRow("De-Sharpen ISP (Natural cinematic detail)", state.deSharpen) {
             onStateChange(state.copy(deSharpen = it))
@@ -3949,12 +3939,7 @@ private fun StereoMeterStrip(level: Float) {
                 i >= 9 -> BmdAccent
                 else -> BmdGreen
             }
-            Box(
-                modifier = Modifier
-                    .width(4.dp)
-                    .height(5.dp)
-                    .background(if (i < lit) c else Color(0xFF282B30))
-            )
+            Box(modifier = Modifier.width(4.dp).height(5.dp).background(if (i < lit) c else Color(0xFF282B30)))
         }
     }
 }
@@ -3982,12 +3967,7 @@ private fun TouchFocusReticle(normX: Float, normY: Float, locked: Boolean, modif
         val cy = normY * size.height
         val box = 56.dp.toPx()
         val color = if (locked) BmdAccent else Color.White
-        drawRect(
-            color = color,
-            topLeft = Offset(cx - box / 2f, cy - box / 2f),
-            size = Size(box, box),
-            style = Stroke(width = 2.dp.toPx())
-        )
+        drawRect(color = color, topLeft = Offset(cx - box / 2f, cy - box / 2f), size = Size(box, box), style = Stroke(width = 2.dp.toPx()))
     }
 }
 
@@ -3996,12 +3976,7 @@ private fun SafeAreaOverlay(modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
         val mx = size.width * 0.05f
         val my = size.height * 0.05f
-        drawRect(
-            color = Color(0x88FFB300),
-            topLeft = Offset(mx, my),
-            size = Size(size.width - mx * 2f, size.height - my * 2f),
-            style = Stroke(width = 1.dp.toPx())
-        )
+        drawRect(color = Color(0x88FFB300), topLeft = Offset(mx, my), size = Size(size.width - mx * 2f, size.height - my * 2f), style = Stroke(width = 1.dp.toPx()))
     }
 }
 
@@ -4064,6 +4039,9 @@ private fun RuleOfThirdsGrid(modifier: Modifier = Modifier) {
     "app/src/main/java/com/pixelprocam/app/MainActivity.kt": r'''package com.pixelprocam.app
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -4092,14 +4070,21 @@ import com.pixelprocam.app.render.CubeLut
 import com.pixelprocam.app.render.CubeLutLoader
 import com.pixelprocam.app.ui.BlackmagicCameraApp
 import kotlinx.coroutines.delay
+import java.io.PrintWriter
+import java.io.StringWriter
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var engine: PixelCameraEngine
     private lateinit var presetStore: PresetStore
     private var activeSurface: Surface? = null
-    private var latestState: CameraUiState = CameraUiState()
+
+    private val uiStateHolder = mutableStateOf(CameraUiState())
+    private val capabilitiesHolder = mutableStateOf(CameraCapabilities())
+    private val histogramHolder = mutableStateOf(FloatArray(32))
+    private val audioInputsHolder = mutableStateOf<List<AudioInputOption>>(emptyList())
     private val displayRotState = mutableIntStateOf(0)
+    private val crashLogHolder = mutableStateOf<String?>(null)
 
     private val requiredPermissions = arrayOf(
         Manifest.permission.CAMERA,
@@ -4108,18 +4093,46 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashGuard()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         presetStore = PresetStore(this)
         updateDisplayRotation()
 
+        // Initialize engine BEFORE setContent so GLThread can never hit an uninitialized engine
+        engine = PixelCameraEngine(
+            context = this,
+            onCapabilitiesLoaded = { caps ->
+                runOnUiThread {
+                    capabilitiesHolder.value = caps
+                    audioInputsHolder.value = engine.listAudioInputs()
+                }
+            },
+            onStatusMessage = { msg ->
+                runOnUiThread {
+                    uiStateHolder.value = uiStateHolder.value.copy(isCapturing = false, statusBanner = msg)
+                }
+            },
+            onAudioRouted = { micLabel ->
+                runOnUiThread {
+                    uiStateHolder.value = uiStateHolder.value.copy(routedAudioLabel = micLabel)
+                }
+            }
+        )
+        engine.setDisplayRotationDegrees(displayRotState.intValue)
+        audioInputsHolder.value = engine.listAudioInputs()
+
         setContent {
             var hasPermissions by remember { mutableStateOf(allPermissionsGranted()) }
-            var uiState by remember { mutableStateOf(CameraUiState()) }
-            var capabilities by remember { mutableStateOf(CameraCapabilities()) }
-            var histogramBins by remember { mutableStateOf(FloatArray(32)) }
+            val uiState by uiStateHolder
+            val capabilities by capabilitiesHolder
+            val histogramBins by histogramHolder
+            val audioInputs by audioInputsHolder
+            val lastCrashLog by crashLogHolder
+
             var audioLevelNorm by remember { mutableFloatStateOf(0f) }
-            var remainingSeconds by remember { mutableLongStateOf(0L) }
-            var audioInputs by remember { mutableStateOf<List<AudioInputOption>>(emptyList()) }
+            var remainingSeconds by remember {
+                mutableLongStateOf(engine.estimateRemainingSeconds(uiState.videoBitrate.bps))
+            }
             var mediaItems by remember { mutableStateOf<List<MediaClipItem>>(emptyList()) }
 
             val builtInLuts = remember {
@@ -4134,43 +4147,12 @@ class MainActivity : ComponentActivity() {
             val allLuts = remember(builtInLuts, customLuts) { builtInLuts + customLuts }
             var lutIndex by remember { mutableIntStateOf(-1) }
 
-            DisposableEffect(Unit) {
-                engine = PixelCameraEngine(
-                    context = this@MainActivity,
-                    onCapabilitiesLoaded = { caps ->
-                        runOnUiThread {
-                            capabilities = caps
-                            audioInputs = engine.listAudioInputs()
-                        }
-                    },
-                    onStatusMessage = { msg ->
-                        runOnUiThread {
-                            uiState = uiState.copy(isCapturing = false, statusBanner = msg)
-                            latestState = uiState
-                        }
-                    },
-                    onAudioRouted = { micLabel ->
-                        runOnUiThread {
-                            uiState = uiState.copy(routedAudioLabel = micLabel)
-                            latestState = uiState
-                        }
-                    }
-                )
-                engine.setDisplayRotationDegrees(displayRotState.intValue)
-                remainingSeconds = engine.estimateRemainingSeconds(uiState.videoBitrate.bps)
-                audioInputs = engine.listAudioInputs()
-                onDispose { engine.stop() }
-            }
-
             LaunchedEffect(uiState.videoBitrate, uiState.isRecording) {
                 while (true) {
-                    if (::engine.isInitialized) {
-                        remainingSeconds = engine.estimateRemainingSeconds(uiState.videoBitrate.bps)
-                        val thermal = engine.readThermalStatusLabel()
-                        if (thermal != uiState.thermalLabel) {
-                            uiState = uiState.copy(thermalLabel = thermal)
-                            latestState = uiState
-                        }
+                    remainingSeconds = engine.estimateRemainingSeconds(uiStateHolder.value.videoBitrate.bps)
+                    val thermal = engine.readThermalStatusLabel()
+                    if (thermal != uiStateHolder.value.thermalLabel) {
+                        uiStateHolder.value = uiStateHolder.value.copy(thermalLabel = thermal)
                     }
                     delay(2000L)
                 }
@@ -4179,7 +4161,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(uiState.isRecording) {
                 if (uiState.isRecording) {
                     while (true) {
-                        audioLevelNorm = if (::engine.isInitialized) engine.pollAudioLevel() else 0f
+                        audioLevelNorm = engine.pollAudioLevel()
                         delay(60L)
                     }
                 } else {
@@ -4190,8 +4172,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(uiState.focusPointNorm, uiState.aeAfLocked) {
                 if (uiState.focusPointNorm != null && !uiState.aeAfLocked) {
                     delay(2500L)
-                    uiState = uiState.copy(focusPointNorm = null)
-                    latestState = uiState
+                    uiStateHolder.value = uiStateHolder.value.copy(focusPointNorm = null)
                 }
             }
 
@@ -4207,12 +4188,11 @@ class MainActivity : ComponentActivity() {
                     .onSuccess { loaded ->
                         customLuts = customLuts + loaded
                         lutIndex = builtInLuts.size + customLuts.lastIndex
-                        uiState = uiState.copy(
+                        uiStateHolder.value = uiStateHolder.value.copy(
                             lutEnabled = true,
                             lutName = loaded.title,
                             statusBanner = "Loaded ${loaded.size}x3 LUT: ${loaded.title}"
                         )
-                        latestState = uiState
                     }
                     .onFailure { err ->
                         Toast.makeText(this@MainActivity, err.message ?: "LUT load failed", Toast.LENGTH_LONG).show()
@@ -4241,95 +4221,96 @@ class MainActivity : ComponentActivity() {
                         remainingSeconds = remainingSeconds,
                         audioInputs = audioInputs,
                         mediaItems = mediaItems,
+                        lastCrashLog = lastCrashLog,
+                        onCopyCrash = { log ->
+                            val cm = getSystemService(ClipboardManager::class.java)
+                            cm.setPrimaryClip(ClipData.newPlainText("MJCamCrash", log))
+                            Toast.makeText(this, "Crash log copied", Toast.LENGTH_SHORT).show()
+                        },
+                        onDismissCrash = {
+                            getSharedPreferences("mj_cam_crash", Context.MODE_PRIVATE).edit().clear().apply()
+                            crashLogHolder.value = null
+                        },
                         onSurfaceReady = { surface ->
                             activeSurface = surface
-                            latestState = uiState
                             engine.setDisplayRotationDegrees(displayRotState.intValue)
-                            engine.start(surface, uiState)
+                            engine.start(surface, uiStateHolder.value)
                         },
                         onHistogramUpdate = { bins ->
-                            runOnUiThread { histogramBins = bins }
+                            runOnUiThread { histogramHolder.value = bins }
                         },
                         onStateChange = { newState ->
-                            uiState = newState
-                            latestState = newState
+                            uiStateHolder.value = newState
                             engine.updateSettings(newState)
                         },
                         onSwitchLens = { newLens ->
-                            val updated = uiState.copy(
+                            val updated = uiStateHolder.value.copy(
                                 lens = newLens,
                                 zoomRatio = newLens.defaultZoom,
                                 focusDistance = null,
                                 activePalette = ActivePalette.NONE
                             )
-                            uiState = updated
-                            latestState = updated
+                            uiStateHolder.value = updated
                             engine.switchLens(updated)
                         },
                         onTouchFocus = { nx, ny, lock ->
-                            uiState = uiState.copy(
+                            uiStateHolder.value = uiStateHolder.value.copy(
                                 focusPointNorm = nx to ny,
                                 focusDistance = null,
                                 aeAfLocked = lock,
                                 statusBanner = if (lock) "AE/AF Locked" else "Focus Set"
                             )
-                            latestState = uiState
                             engine.triggerTouchFocus(nx, ny, lock)
                         },
                         onSavePreset = { slot ->
-                            presetStore.savePreset(slot, uiState)
+                            presetStore.savePreset(slot, uiStateHolder.value)
                             Toast.makeText(this, "Saved rig to ${slot.name}", Toast.LENGTH_SHORT).show()
                         },
                         onLoadPreset = { slot ->
-                            val loaded = presetStore.loadPreset(slot, uiState)
+                            val loaded = presetStore.loadPreset(slot, uiStateHolder.value)
                                 .copy(statusBanner = "Loaded ${slot.name}")
-                            uiState = loaded
-                            latestState = loaded
+                            uiStateHolder.value = loaded
                             engine.updateSettings(loaded)
                         },
                         onShutterClick = {
-                            uiState = uiState.copy(isCapturing = true, statusBanner = "Capturing...")
-                            latestState = uiState
+                            uiStateHolder.value = uiStateHolder.value.copy(isCapturing = true, statusBanner = "Capturing...")
                             engine.capturePhoto()
                         },
                         onToggleRecording = {
-                            if (uiState.isRecording) {
-                                val nextTake = uiState.slate.take + 1
-                                uiState = uiState.copy(
+                            val cur = uiStateHolder.value
+                            if (cur.isRecording) {
+                                val nextTake = cur.slate.take + 1
+                                uiStateHolder.value = cur.copy(
                                     isRecording = false,
-                                    slate = uiState.slate.copy(take = nextTake),
+                                    slate = cur.slate.copy(take = nextTake),
                                     statusBanner = "Finalizing MP4..."
                                 )
-                                latestState = uiState
                                 engine.stopVideoRecording()
                             } else {
-                                audioInputs = engine.listAudioInputs()
-                                uiState = uiState.copy(
+                                audioInputsHolder.value = engine.listAudioInputs()
+                                uiStateHolder.value = cur.copy(
                                     isRecording = true,
                                     activePalette = ActivePalette.NONE,
-                                    statusBanner = "Starting ${uiState.videoProfile.label}..."
+                                    statusBanner = "Starting ${cur.videoProfile.label}..."
                                 )
-                                latestState = uiState
                                 engine.startVideoRecording()
                             }
                         },
                         onExtensionChange = { ext ->
-                            uiState = uiState.copy(
+                            uiStateHolder.value = uiStateHolder.value.copy(
                                 extensionMode = ext,
                                 statusBanner = if (ext == ExtensionMode.OFF) "MJ Cam Pro" else "Pixel ${ext.label}"
                             )
-                            latestState = uiState
                             engine.switchExtensionMode(ext)
                         },
                         onCycleLut = {
                             lutIndex = if (lutIndex >= allLuts.lastIndex) -1 else lutIndex + 1
                             val selected = allLuts.getOrNull(lutIndex)
-                            uiState = uiState.copy(
+                            uiStateHolder.value = uiStateHolder.value.copy(
                                 lutEnabled = selected != null,
                                 lutName = selected?.title ?: "OFF",
                                 statusBanner = if (selected != null) "LUT: ${selected.title}" else "LUT Off"
                             )
-                            latestState = uiState
                         },
                         onImportCubeLut = { lutPickerLauncher.launch(arrayOf("*/*")) },
                         onRefreshMedia = {
@@ -4352,6 +4333,21 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
+        }
+    }
+
+    private fun installCrashGuard() {
+        val prefs = getSharedPreferences("mj_cam_crash", Context.MODE_PRIVATE)
+        crashLogHolder.value = prefs.getString("last_crash", null)
+
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val sw = StringWriter()
+                throwable.printStackTrace(PrintWriter(sw))
+                prefs.edit().putString("last_crash", sw.toString().take(3000)).commit()
+            }
+            prev?.uncaughtException(thread, throwable)
         }
     }
 
@@ -4388,8 +4384,13 @@ class MainActivity : ComponentActivity() {
         val surf = activeSurface
         if (::engine.isInitialized && surf != null && surf.isValid && allPermissionsGranted()) {
             engine.setDisplayRotationDegrees(displayRotState.intValue)
-            engine.start(surf, latestState)
+            engine.start(surf, uiStateHolder.value)
         }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (::engine.isInitialized) engine.stop()
     }
 }
 '''
